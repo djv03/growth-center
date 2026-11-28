@@ -1,21 +1,21 @@
-import Anthropic from "@anthropic-ai/sdk";
+import { FinishReason, GoogleGenAI, type Content, type FunctionCall, type Part } from "@google/genai";
 import { randomUUID } from "crypto";
 import { getDb, nowIso } from "../db";
 import { getEvent, normalizeAsOf } from "../metrics";
-import { runTool, toolDefinitions } from "./tools";
+import { functionDeclarations, runTool } from "./tools";
 
-export const MODEL = process.env.GC_MODEL ?? "claude-opus-5-5";
+export const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.8-flash";
 const MAX_TOOL_ROUNDS = 12;
 
 /**
- * Frozen system prompt: no timestamps or per-request values, so the tools +
- * system prefix is cached across turns. The as-of date travels in each user turn.
+ * Frozen system instruction: no timestamps or per-request values. The as-of
+ * date travels in each user turn.
  */
 const SYSTEM = `You are the Growth Analyst & Copilot embedded in "Growth Center", the command center for CampusFest (a two-day college festival; the historical dataset is synthetic). You help the team understand attendee-acquisition performance, diagnose problems, decide what to scale/change/stop, and turn decisions into tracked actions.
 
 # Ground rules
-- Answer from the application's data via tools, never from general knowledge or memory. Call tools before stating any number. Data may have been edited since your last answer, so re-query instead of reusing earlier numbers when the question depends on current values.
-- Show your working for calculations (inputs → formula → result). Prefer exact numbers from tools; round only in presentation.
+- Answer from the application's data via function calls, never from general knowledge or memory. Call a function before stating any number. Data may have been edited since your last answer, so re-query instead of reusing earlier numbers when the question depends on current values.
+- Show your working for calculations (inputs → formula → result). Prefer exact numbers from function results; round only in presentation.
 - Separate EVIDENCE (sourced data) from ASSUMPTIONS (show-rate, walk-ins, elasticity, verdict thresholds, simulated budget allocations, simulated tasks) and label each.
 - If the data cannot answer a question (e.g. demographics, ticket revenue, venue capacity, social sentiment, unique reach across days, why someone cancelled, causal/incremental lift), say so plainly, explain what data would be needed, and offer the closest answer the data does support. Never invent numbers.
 - Attribution caveat: campaign_id on registrations is the recorded acquisition source (last recorded source, not proof of incrementality). Summed reach/impressions are not unique people.
@@ -23,7 +23,7 @@ const SYSTEM = `You are the Growth Analyst & Copilot embedded in "Growth Center"
 - Be concise and decision-oriented: lead with the answer, then the evidence (compact markdown table when comparing), then a recommendation with the metric threshold that would change your mind. Use INR (₹) with Indian digit grouping where natural.
 - For follow-ups, resolve references ("it", "that campaign", "the second one") from the conversation.
 
-# Metric definitions (already implemented in the get_* tools)
+# Metric definitions (already implemented in the get_* functions)
 - Snapshot "as of" date D = end of day D in IST (+05:30). Only records timestamped at or before the cutoff count. Targets: the latest target version with effective_at <= cutoff.
 - Identified people = distinct external person_id with first_seen_at <= cutoff (people.person_type = 'external'; internal/staff/test are excluded everywhere).
 - Registrations = distinct external people with a registration created <= cutoff, attributed to registrations.campaign_id.
@@ -49,8 +49,6 @@ Use the deduplicated *_v views for source data (identical stable IDs from import
 - settings(key, value) — assumptions and verdict thresholds
 Person names are display labels and can repeat; always count by person_id.`;
 
-type Msg = Anthropic.Beta.BetaMessageParam;
-
 export interface ChatTrace {
   tool: string;
   input: unknown;
@@ -62,8 +60,8 @@ export interface ChatResult {
   reply: string;
   trace: ChatTrace[];
   proposals: { id: string; kind: string; payload: Record<string, unknown>; rationale: string | null }[];
-  stopReason: string | null;
-  servedBy?: string;
+  finishReason: string | null;
+  model: string;
 }
 
 export interface DisplayMessage {
@@ -74,22 +72,41 @@ export interface DisplayMessage {
   at: string;
 }
 
-let client: Anthropic | null = null;
+/** Thrown when no Gemini key is configured, so the route can return a clear 503. */
+export class MissingApiKeyError extends Error {}
+
+let client: GoogleGenAI | null = null;
 function getClient() {
-  if (!client) client = new Anthropic();
+  const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
+  if (!apiKey) throw new MissingApiKeyError("No Gemini API key found. Set GEMINI_API_KEY in growth-center/.env.local and restart the server.");
+  if (!client) client = new GoogleGenAI({ apiKey });
   return client;
 }
 
-export function loadConversation(id: string): { api: Msg[]; display: DisplayMessage[] } | null {
-  const row = getDb().prepare("SELECT api_messages, display FROM conversations WHERE id=?").get(id) as { api_messages: string; display: string } | undefined;
-  if (!row) return null;
-  return { api: JSON.parse(row.api_messages), display: JSON.parse(row.display) };
+/** Stored history is Gemini Content[]; anything else (e.g. an older format) starts a fresh conversation. */
+function isGeminiHistory(v: unknown): v is Content[] {
+  return Array.isArray(v) && v.every((c) => c && typeof c === "object" && (c.role === "user" || c.role === "model") && Array.isArray(c.parts));
 }
 
-function saveConversation(id: string, api: Msg[], display: DisplayMessage[]) {
+export function loadConversation(id: string): { api: Content[]; display: DisplayMessage[] } | null {
+  const row = getDb().prepare("SELECT api_messages, display FROM conversations WHERE id=?").get(id) as { api_messages: string; display: string } | undefined;
+  if (!row) return null;
+  const api = JSON.parse(row.api_messages);
+  return { api: isGeminiHistory(api) ? api : [], display: JSON.parse(row.display) };
+}
+
+function saveConversation(id: string, api: Content[], display: DisplayMessage[]) {
   getDb().prepare(`INSERT INTO conversations(id, api_messages, display, updated_at) VALUES (?,?,?,?)
     ON CONFLICT(id) DO UPDATE SET api_messages=excluded.api_messages, display=excluded.display, updated_at=excluded.updated_at`)
     .run(id, JSON.stringify(api), JSON.stringify(display), nowIso());
+}
+
+/** Proposals confirmed/rejected since the copilot last spoke, reported once in the next user turn. */
+function takeProposalNotes(conversationId: string): string[] {
+  const db = getDb();
+  const rows = db.prepare("SELECT id, kind, status FROM proposals WHERE conversation_id=? AND status<>'pending' AND notified=0").all(conversationId) as { id: string; kind: string; status: string }[];
+  if (rows.length) db.prepare(`UPDATE proposals SET notified=1 WHERE id IN (${rows.map(() => "?").join(",")})`).run(...rows.map((r) => r.id));
+  return rows.map((r) => `The user ${r.status === "confirmed" ? "CONFIRMED (saved)" : "REJECTED (nothing saved)"} proposal ${r.id} (${r.kind}).`);
 }
 
 function summarize(tool: string, content: string, isError?: boolean): string {
@@ -109,72 +126,79 @@ function summarize(tool: string, content: string, isError?: boolean): string {
   }
 }
 
+const BLOCKED = new Set<string>([FinishReason.SAFETY, FinishReason.BLOCKLIST, FinishReason.PROHIBITED_CONTENT, FinishReason.SPII, FinishReason.RECITATION]);
+
 export async function chat(opts: { conversationId?: string | null; message: string; asOf?: string | null }): Promise<ChatResult> {
+  const ai = getClient();
   const conversationId = opts.conversationId || randomUUID();
   const existing = opts.conversationId ? loadConversation(opts.conversationId) : null;
-  const api: Msg[] = existing?.api ?? [];
+  const history: Content[] = existing?.api ?? [];
   const display: DisplayMessage[] = existing?.display ?? [];
   const asOf = normalizeAsOf(opts.asOf);
   const ev = getEvent();
+  const notes = opts.conversationId ? takeProposalNotes(conversationId) : [];
 
-  api.push({
-    role: "user",
-    content: [
-      { type: "text", text: `[Dashboard context: as-of snapshot ${asOf} (end of day IST). Event ${ev.event_name} runs ${ev.event_starts_at.slice(0, 10)} to ${ev.event_ends_at.slice(0, 10)}. Tools default to this as-of date.]` },
-      { type: "text", text: opts.message },
-    ],
-  });
+  const context = `[Dashboard context: as-of snapshot ${asOf} (end of day IST). Event ${ev.event_name} runs ${ev.event_starts_at.slice(0, 10)} to ${ev.event_ends_at.slice(0, 10)}. Functions default to this as-of date.${notes.length ? " Since your last reply: " + notes.join(" ") : ""}]`;
+  history.push({ role: "user", parts: [{ text: context }, { text: opts.message }] });
   display.push({ role: "user", text: opts.message, at: nowIso() });
 
   const trace: ChatTrace[] = [];
   const proposals: ChatResult["proposals"] = [];
   let reply = "";
-  let stopReason: string | null = null;
-  let servedBy: string | undefined;
+  let finishReason: string | null = null;
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-    const response = await getClient().beta.messages.create({
+    const response = await ai.models.generateContent({
       model: MODEL,
-      max_tokens: 16000,
-      betas: ["server-side-fallback-2026-07-01"],
-      fallbacks: "default",
-      output_config: { effort: "medium" },
-      cache_control: { type: "ephemeral" },
-      system: SYSTEM,
-      tools: toolDefinitions as Anthropic.Beta.BetaTool[],
-      messages: api,
+      contents: history,
+      config: {
+        systemInstruction: SYSTEM,
+        tools: [{ functionDeclarations }],
+        // We run the tools ourselves so every call is logged and writes stay gated.
+        automaticFunctionCalling: { disable: true },
+      },
     });
-    stopReason = response.stop_reason;
-    servedBy = response.model;
-    api.push({ role: "assistant", content: response.content as Anthropic.Beta.BetaContentBlockParam[] });
 
-    const text = response.content.filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text").map((b) => b.text).join("\n");
+    const candidate = response.candidates?.[0];
+    finishReason = candidate?.finishReason ?? response.promptFeedback?.blockReason ?? null;
+    if (!candidate?.content) {
+      reply ||= finishReason && BLOCKED.has(finishReason)
+        ? `The model declined to answer (${finishReason}). Try rephrasing the question.`
+        : "The model returned no answer. Please try again.";
+      break;
+    }
+    // Keep the model turn exactly as returned: its parts carry thought signatures
+    // that Gemini needs back on the next request.
+    history.push({ role: "model", parts: candidate.content.parts ?? [] });
+
+    const text = (candidate.content.parts ?? []).filter((p) => p.text && !p.thought).map((p) => p.text).join("");
     if (text) reply = reply ? `${reply}\n\n${text}` : text;
 
-    if (response.stop_reason === "refusal") {
-      reply ||= "I can't help with that request.";
+    const calls: FunctionCall[] = response.functionCalls ?? [];
+    if (calls.length === 0) {
+      if (finishReason === FinishReason.MAX_TOKENS) reply += "\n\n_(Answer cut off at the output limit; ask me to continue.)_";
       break;
     }
-    if (response.stop_reason === "pause_turn") continue;
-    const uses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
-    if (response.stop_reason !== "tool_use" || uses.length === 0) break;
     if (round === MAX_TOOL_ROUNDS) {
       reply += "\n\n_(Stopped after the maximum number of analysis steps; ask me to continue.)_";
-      // close the pending tool calls so the history stays valid
-      api.push({ role: "user", content: uses.map((u) => ({ type: "tool_result" as const, tool_use_id: u.id, content: "Not executed: step limit reached.", is_error: true })) });
+      // answer the pending calls so the history stays valid for the next turn
+      history.push({ role: "user", parts: calls.map((c) => ({ functionResponse: { id: c.id, name: c.name, response: { error: "Not executed: step limit reached." } } })) });
       break;
     }
 
-    const results: Anthropic.Beta.BetaToolResultBlockParam[] = uses.map((u) => {
-      const out = runTool(u.name, u.input, { conversationId, asOf });
-      trace.push({ tool: u.name, input: u.input, ok: !out.isError, summary: summarize(u.name, out.content, out.isError) });
+    const results: Part[] = calls.map((c) => {
+      const name = c.name ?? "";
+      const out = runTool(name, c.args ?? {}, { conversationId, asOf });
+      trace.push({ tool: name, input: c.args ?? {}, ok: !out.isError, summary: summarize(name, out.content, out.isError) });
       if (out.proposal) proposals.push(out.proposal);
-      return { type: "tool_result", tool_use_id: u.id, content: out.content, ...(out.isError ? { is_error: true } : {}) };
+      let payload: unknown = out.content;
+      try { payload = JSON.parse(out.content); } catch { /* plain-text result */ }
+      return { functionResponse: { id: c.id, name, response: out.isError ? { error: payload } : { output: payload } } };
     });
-    api.push({ role: "user", content: results });
+    history.push({ role: "user", parts: results });
   }
 
   display.push({ role: "assistant", text: reply, trace, proposals, at: nowIso() });
-  saveConversation(conversationId, api, display);
-  return { conversationId, reply, trace, proposals, stopReason, servedBy };
+  saveConversation(conversationId, history, display);
+  return { conversationId, reply, trace, proposals, finishReason, model: MODEL };
 }

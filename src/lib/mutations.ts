@@ -207,13 +207,7 @@ export function resolveProposal(id: string, action: "confirm" | "reject", edits?
       result = updateCampaign(campaign_id, patch, "user (via AI copilot)");
     }
   }
-  db.prepare("UPDATE proposals SET status=?, resolved_at=? WHERE id=?").run(action === "confirm" ? "confirmed" : "rejected", nowIso(), id);
-  // Let the copilot know the outcome on its next turn.
-  const conv = db.prepare("SELECT api_messages FROM proposals p JOIN conversations c ON c.id = p.conversation_id WHERE p.id=?").get(id) as { api_messages: string } | undefined;
-  if (conv) {
-    const api = JSON.parse(conv.api_messages);
-    api.push({ role: "user", content: [{ type: "text", text: `[System note: the user ${action === "confirm" ? "CONFIRMED" : "REJECTED"} proposal ${id} (${p.kind}).${action === "confirm" ? " It has been saved." : " Nothing was saved."}]` }] });
-    db.prepare("UPDATE conversations SET api_messages=? WHERE id=(SELECT conversation_id FROM proposals WHERE id=?)").run(JSON.stringify(api), id);
-  }
+  // notified=0: the copilot is told the outcome at the start of its next turn
+  db.prepare("UPDATE proposals SET status=?, resolved_at=?, notified=0 WHERE id=?").run(action === "confirm" ? "confirmed" : "rejected", nowIso(), id);
   return { status: action === "confirm" ? "confirmed" : "rejected", result };
 }

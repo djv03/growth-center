@@ -1,4 +1,4 @@
-import type Anthropic from "@anthropic-ai/sdk";
+import type { FunctionDeclaration } from "@google/genai";
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import { getDb, getReadonlyDb, nowIso } from "../db";
@@ -69,10 +69,11 @@ const descriptions: Record<ToolName, string> = {
     "Propose changing a campaign's status, planned budget or owner. Does NOT apply the change: the user must confirm the card in the UI.",
 };
 
-export const toolDefinitions: Anthropic.Tool[] = (Object.keys(schemas) as ToolName[]).map((name) => ({
+/** Gemini function declarations; parameters are passed as plain JSON Schema. */
+export const functionDeclarations: FunctionDeclaration[] = (Object.keys(schemas) as ToolName[]).map((name) => ({
   name,
   description: descriptions[name],
-  input_schema: zodToJsonSchema(schemas[name]) as Anthropic.Tool.InputSchema,
+  parametersJsonSchema: zodToJsonSchema(schemas[name]),
 }));
 
 /** Minimal zod(v3) -> JSON Schema converter for the shapes used above. */

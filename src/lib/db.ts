@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 CREATE TABLE IF NOT EXISTS proposals (
   id TEXT PRIMARY KEY, conversation_id TEXT, kind TEXT NOT NULL, payload TEXT NOT NULL,
-  rationale TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, resolved_at TEXT
+  rationale TEXT, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL, resolved_at TEXT,
+  notified INTEGER NOT NULL DEFAULT 0              -- outcome reported back to the copilot?
 );
 
 -- Deduplicated views: identical stable IDs from import retries count once.
@@ -136,6 +137,9 @@ export function getDb(): Database.Database {
   const db = new Database(DB_PATH);
   db.pragma("journal_mode = WAL");
   db.exec(SCHEMA);
+  // migration for databases created before proposals.notified existed
+  const cols = (db.prepare("PRAGMA table_info(proposals)").all() as { name: string }[]).map((c) => c.name);
+  if (!cols.includes("notified")) db.exec("ALTER TABLE proposals ADD COLUMN notified INTEGER NOT NULL DEFAULT 0");
   const ins = db.prepare("INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)");
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) ins.run(k, v);
   global.__gcDb = db;
