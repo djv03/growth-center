@@ -66,7 +66,7 @@ const descriptions: Record<ToolName, string> = {
   propose_task:
     "Propose a new action item. This does NOT save anything: it shows the user a confirmation card and the task is created only if they confirm. Use when the user asks to turn an insight into an action, or when you recommend an action and the user agrees.",
   propose_campaign_update:
-    "Propose changing a campaign's status, planned budget or owner. Does NOT apply the change: the user must confirm the card in the UI.",
+    "Propose changing a campaign's status, planned budget or owner. Include ONLY the fields the user asked to change; omit the others (omitted fields stay unchanged). Does NOT apply the change: the user must confirm the card in the UI.",
 };
 
 /** Gemini function declarations; parameters are passed as plain JSON Schema. */

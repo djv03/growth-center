@@ -5,7 +5,21 @@ import { getEvent, normalizeAsOf } from "../metrics";
 import { functionDeclarations, runTool } from "./tools";
 
 export const MODEL = process.env.GEMINI_MODEL ?? "gemini-3.8-flash";
+/** Tried in order only when MODEL stays overloaded after retries. Comma-separated; set GEMINI_FALLBACK_MODELS="" to disable. */
+export const FALLBACK_MODELS = (process.env.GEMINI_FALLBACK_MODELS ?? "gemini-3.7-flash,gemini-3.5-flash-lite").split(",").map((s) => s.trim()).filter(Boolean);
 const MAX_TOOL_ROUNDS = 12;
+const CALL_TIMEOUT_MS = Number(process.env.GEMINI_TIMEOUT_MS ?? 40_000);
+const RETRY_DELAY_MS = 2_000;          // one retry, on the first model tried only
+const COOLDOWN_MS = 5 * 60_000;        // skip a model that just failed with overload for this long
+const cooldownUntil = new Map<string, number>();
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Overload, rate limit, server errors and timeouts are worth retrying; bad requests/keys are not. */
+function isTransient(e: unknown): boolean {
+  const status = (e as { status?: number })?.status;
+  if (typeof status === "number") return status === 429 || status >= 500;
+  return /timeout|timed out|abort|ECONNRESET|fetch failed|socket/i.test(String((e as Error)?.message ?? e));
+}
 
 /**
  * Frozen system instruction: no timestamps or per-request values. The as-of
@@ -17,7 +31,7 @@ const SYSTEM = `You are the Growth Analyst & Copilot embedded in "Growth Center"
 - Answer from the application's data via function calls, never from general knowledge or memory. Call a function before stating any number. Data may have been edited since your last answer, so re-query instead of reusing earlier numbers when the question depends on current values.
 - Show your working for calculations (inputs → formula → result). Prefer exact numbers from function results; round only in presentation.
 - Separate EVIDENCE (sourced data) from ASSUMPTIONS (show-rate, walk-ins, elasticity, verdict thresholds, simulated budget allocations, simulated tasks) and label each.
-- If the data cannot answer a question (e.g. demographics, ticket revenue, venue capacity, social sentiment, unique reach across days, why someone cancelled, causal/incremental lift), say so plainly, explain what data would be needed, and offer the closest answer the data does support. Never invent numbers.
+- If the data cannot answer a question (e.g. demographics, ticket revenue, venue capacity, social sentiment, unique reach across days, why someone cancelled, causal/incremental lift), say so plainly, explain what data would be needed, and offer the closest answer the data does support. Never invent numbers. Never assume facts about the event that are not in the data (e.g. entry fees, pricing, venue, audience mix); say they are unknown.
 - Attribution caveat: campaign_id on registrations is the recorded acquisition source (last recorded source, not proof of incrementality). Summed reach/impressions are not unique people.
 - Write actions require user confirmation: use propose_task / propose_campaign_update, then tell the user a confirmation card is shown. Never claim something was saved unless the user confirmed.
 - Be concise and decision-oriented: lead with the answer, then the evidence (compact markdown table when comparing), then a recommendation with the metric threshold that would change your mind. Use INR (₹) with Indian digit grouping where natural.
@@ -79,7 +93,8 @@ let client: GoogleGenAI | null = null;
 function getClient() {
   const apiKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY;
   if (!apiKey) throw new MissingApiKeyError("No Gemini API key found. Set GEMINI_API_KEY in growth-center/.env.local and restart the server.");
-  if (!client) client = new GoogleGenAI({ apiKey });
+  // v1beta supports function calling on every Flash model (the SDK's v1 default rejects it on 2.5 fallbacks).
+  if (!client) client = new GoogleGenAI({ apiKey, apiVersion: process.env.GEMINI_API_VERSION || "v1beta" });
   return client;
 }
 
@@ -146,18 +161,48 @@ export async function chat(opts: { conversationId?: string | null; message: stri
   const proposals: ChatResult["proposals"] = [];
   let reply = "";
   let finishReason: string | null = null;
+  // Start with the first model that isn't cooling down after a recent overload.
+  const chain = [MODEL, ...FALLBACK_MODELS.filter((m) => m !== MODEL)];
+  let model = chain.find((m) => (cooldownUntil.get(m) ?? 0) < Date.now()) ?? MODEL;
+
+  // One Gemini request with a timeout. On overload/timeout: retry once, then move down the
+  // fallback chain (the model that answers is kept for the rest of this turn).
+  const generate = async () => {
+    const candidates = chain.slice(Math.max(0, chain.indexOf(model)));
+    let lastErr: unknown;
+    for (const [i, m] of candidates.entries()) {
+      const attempts = i === 0 ? 2 : 1;
+      for (let attempt = 0; attempt < attempts; attempt++) {
+        try {
+          const res = await ai.models.generateContent({
+            model: m,
+            contents: history,
+            config: {
+              systemInstruction: SYSTEM,
+              tools: [{ functionDeclarations }],
+              // We run the tools ourselves so every call is logged and writes stay gated.
+              automaticFunctionCalling: { disable: true },
+              httpOptions: { timeout: CALL_TIMEOUT_MS },
+            },
+          });
+          model = m;
+          return res;
+        } catch (e) {
+          const status = (e as { status?: number })?.status;
+          if (status === 404 && m !== MODEL) break; // fallback not available for this key; keep the real error
+          lastErr = e;
+          if (!isTransient(e)) throw e;
+          console.warn(`[copilot] ${m} attempt ${attempt + 1} failed: ${status ?? ""} ${String((e as Error)?.message ?? e).slice(0, 160)}`);
+          if (attempt + 1 < attempts) await sleep(RETRY_DELAY_MS);
+        }
+      }
+      if (i + 1 < candidates.length) cooldownUntil.set(m, Date.now() + COOLDOWN_MS);
+    }
+    throw lastErr;
+  };
 
   for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-    const response = await ai.models.generateContent({
-      model: MODEL,
-      contents: history,
-      config: {
-        systemInstruction: SYSTEM,
-        tools: [{ functionDeclarations }],
-        // We run the tools ourselves so every call is logged and writes stay gated.
-        automaticFunctionCalling: { disable: true },
-      },
-    });
+    const response = await generate();
 
     const candidate = response.candidates?.[0];
     finishReason = candidate?.finishReason ?? response.promptFeedback?.blockReason ?? null;
@@ -200,5 +245,5 @@ export async function chat(opts: { conversationId?: string | null; message: stri
 
   display.push({ role: "assistant", text: reply, trace, proposals, at: nowIso() });
   saveConversation(conversationId, history, display);
-  return { conversationId, reply, trace, proposals, finishReason, model: MODEL };
+  return { conversationId, reply, trace, proposals, finishReason, model };
 }

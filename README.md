@@ -41,6 +41,7 @@ A snapshot date picker in the header controls every view. Everything is computed
 - `query_data` handles questions the other tools don't cover. It runs on a separate **read-only** SQLite connection and accepts only a single SELECT/WITH statement.
 - The write tools (`propose_task` and `propose_campaign_update`) only create a *proposal*. The UI shows an editable confirmation card, and nothing is saved until the user clicks Confirm. The outcome is fed back into the conversation.
 - The system prompt requires the copilot to ground every number in a tool call, label assumptions, and say when the data can't answer something (e.g. demographics, venue capacity, causal lift).
+- Resilience: each Gemini call has a 40s timeout. On overload (503/504/429) it retries once, then falls back down `GEMINI_FALLBACK_MODELS` (default `gemini-3.7-flash,gemini-3.5-flash-lite`). A model that just failed is skipped for 5 minutes, and the reply reports which model answered.
 - If Gemini blocks a reply (safety, recitation), the copilot says so instead of failing silently. Conversations are persisted in SQLite.
 - The outcome of a confirmed or rejected proposal is passed to the copilot at the start of its next turn.
 

@@ -28,6 +28,7 @@ export const POST = handler(async (req: Request) => {
         e.status === 401 || e.status === 403 ? "The Gemini API key was rejected or lacks access. Check GEMINI_API_KEY in growth-center/.env.local." :
         e.status === 404 ? `Model "${MODEL}" isn't available for this key. Set GEMINI_MODEL in growth-center/.env.local to a model your key can use.` :
         e.status === 429 ? "Gemini rate limit or free-tier quota reached. Wait a minute and retry." :
+        e.status === 503 || e.status === 500 ? "Gemini is overloaded right now (retried, including a fallback model). Please try again in a minute." :
         `Gemini API error ${e.status}: ${e.message}`;
       return NextResponse.json({ error: hint }, { status: e.status === 429 ? 429 : 502 });
     }
